@@ -86,17 +86,22 @@ export default function GalaxyBooth() {
       notify("Kamera siap. Ambil momenmu.");
     } catch { notify("Izin kamera belum diberikan. Kamu tetap bisa upload foto."); }
   };
-  const captureShot = () => {
+  const captureShot = async () => {
     const video = videoRef.current;
-    if (!video || !cameraOn || !video.videoWidth) { setPhotos((current) => nextPhotoSlots(current, stripSize)); notify("Mode contoh ditambahkan. Nyalakan kamera untuk foto asli."); return; }
-    if (photos.length >= totalSlots) return;
+    if (!video || !cameraOn || !video.videoWidth) {
+      if (roomId) { notify("Di LDR pakai kamera atau upload foto asli, jangan mode contoh."); return; }
+      setPhotos((current) => nextPhotoSlots(current, stripSize));
+      notify("Mode contoh ditambahkan. Nyalakan kamera untuk foto asli.");
+      return;
+    }
+    if (photos.length >= totalSlots && !roomId) return;
     const canvas = document.createElement("canvas");
     canvas.width = video.videoWidth; canvas.height = video.videoHeight;
     canvas.getContext("2d")?.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const photo = canvas.toDataURL("image/jpeg", 0.92);
+    const photo = canvas.toDataURL("image/jpeg", 0.82);
+    if (!(await syncRoomPhoto(photo))) return;
     const photoIndex = photos.length + 1;
     setPhotos((current) => [...current, photo]);
-    void syncRoomPhoto(photo);
     notify(`Foto ${photoIndex} tersimpan.`);
   };
   const toggleSticker = (sticker: string) => {
@@ -110,17 +115,26 @@ export default function GalaxyBooth() {
     const files = Array.from(event.target.files ?? []).slice(0, roomId ? 1 : totalSlots - photos.length);
     const selected = await Promise.all(files.map(readFileAsDataUrl));
     if (!selected.length) return;
-    setPhotos((current) => [...current, ...selected]);
-    selected.forEach((photo) => void syncRoomPhoto(photo));
-    event.target.value = ""; notify(`${selected.length} foto ditambahkan.`);
+    const accepted: string[] = [];
+    for (const photo of selected) {
+      if (await syncRoomPhoto(photo)) accepted.push(photo);
+    }
+    if (accepted.length) setPhotos((current) => [...current, ...accepted]);
+    event.target.value = "";
+    if (accepted.length) notify(`${accepted.length} foto ditambahkan.`);
   };
-  const syncRoomPhoto = async (photoData: string) => {
-    if (!roomId || !supabase || !isImageSource(photoData)) return;
+  const syncRoomPhoto = async (photoData: string): Promise<boolean> => {
+    if (!roomId) return true;
+    if (!supabase || !isImageSource(photoData)) return false;
     const { error } = await supabase.rpc("galaxy_save_turn_photo", {
       target_room_id: roomId,
       target_photo_data: photoData,
     });
-    if (error) notify(error.message);
+    if (error) {
+      notify(error.message);
+      return false;
+    }
+    return true;
   };
   const useExamples = () => { setPhotos(Array.from({ length: totalSlots }, (_, index) => `sample-${index + 1}`)); notify("Foto contoh dimuat."); };
   const exportStrip = async () => {
@@ -224,8 +238,8 @@ export default function GalaxyBooth() {
   };
   const joinLdrRoom = async () => {
     const code = inviteCode.trim().toUpperCase();
-    if (!/^[A-Z0-9]{6}$/.test(code)) {
-      notify("Masukkan kode room 6 karakter.");
+    if (!/^[A-Z0-9]{6,12}$/.test(code)) {
+      notify("Masukkan kode room 6–12 karakter.");
       return;
     }
     try {
@@ -241,7 +255,25 @@ export default function GalaxyBooth() {
       notify(error instanceof Error ? error.message : "Tidak dapat masuk ke room.");
     }
   };
-  useEffect(() => { if (isSupabaseConfigured) void ensureAnonymousSession().catch(() => undefined); }, []);
+  useEffect(() => {
+    const client = supabase;
+    if (!client) return;
+    const syncAccount = async () => {
+      const { data } = await client.auth.getUser();
+      const user = data.user;
+      setAccountEmail(user && user.app_metadata?.provider !== "anonymous" ? user.email ?? null : null);
+    };
+    void syncAccount();
+    const { data: listener } = client.auth.onAuthStateChange((_event, session) => {
+      const user = session?.user;
+      setAccountEmail(user && user.app_metadata?.provider !== "anonymous" ? user.email ?? null : null);
+    });
+    return () => listener.subscription.unsubscribe();
+  }, []);
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    void ensureAnonymousSession().then(async () => { await supabase?.rpc("galaxy_purge_expired_rooms"); }).catch(() => undefined);
+  }, []);
   useEffect(() => {
     const client = supabase;
     if (!roomId || !client) return;
@@ -257,13 +289,13 @@ export default function GalaxyBooth() {
 
   return <main className="galaxy-shell">
     <a className="skip-link" href="#studio">Lewati ke studio foto</a>
-    <header className="galaxy-topbar"><a className="galaxy-brand" href="#studio" aria-label="Galaxy Photobooth beranda"><span aria-hidden="true" className="planet-mark" />GALAXY <small>PHOTOBOOTH</small></a><div className="top-actions"><span className="privacy-label"><i aria-hidden="true" /> Foto stay di device kamu</span><button className="account-button" onClick={() => setAccountOpen(true)}>{accountEmail ? "Kode redeem" : "Masuk / redeem"}</button><a className="donate-link" href={TRAKTEER_URL} target="_blank" rel="noreferrer">Dukung di Trakteer</a></div></header>
+    <header className="galaxy-topbar"><a className="galaxy-brand" href="#studio" aria-label="Galaxy Photobooth beranda"><span aria-hidden="true" className="planet-mark" />GALAXY <small>PHOTOBOOTH</small></a><div className="top-actions"><span className="privacy-label"><i aria-hidden="true" /> {mode === "ldr" ? "Foto LDR dibagi ke room aktif" : "Foto solo stay di device kamu"}</span><button className="account-button" onClick={() => setAccountOpen(true)}>{accountEmail ? "Kode redeem" : "Masuk / redeem"}</button><a className="donate-link" href={TRAKTEER_URL} target="_blank" rel="noreferrer">Dukung di Trakteer</a></div></header>
     <section className="galaxy-intro"><div><p className="kicker">PHOTOBOOTH ONLINE · INDONESIA</p><h1>Jepret dulu,<br /><em>masukin ke orbit.</em></h1></div><p>Foto dari kamera atau galeri, bebas. Pilih strip, tempel stiker, terus simpan buat nanti.</p></section>
-    <section className="mode-choice" aria-label="Pilih mode photobooth"><button className={mode === "langsung" ? "active" : ""} onClick={() => setMode("langsung")}><span>SOLO / BARENG</span><b>Satu perangkat</b><small>Foto sendiri atau bersama teman di tempat yang sama.</small></button><button className={mode === "ldr" ? "active" : ""} onClick={() => setMode("ldr")}><span>LDR MODE</span><b>Jauh tetap satu frame</b><small>Buat room untuk 2–4 orang dan foto bersama dari tempat berbeda.</small></button>{mode === "ldr" && <div className="ldr-config"><span>Berapa orang?</span>{[2,3,4].map((count) => <button key={count} className={roomSize === count ? "active" : ""} onClick={() => setRoomSize(count)}>{count} orang</button>)}<button className="create-room" onClick={() => void createLdrRoom()}>{sessionReady ? "Buat room" : "Menyiapkan room"}</button>{roomCode && <strong className="room-code">Kode room: {roomCode}</strong>}<div className="join-room"><label htmlFor="invite-code">Sudah punya kode?</label><div><input id="invite-code" value={inviteCode} onChange={(event) => setInviteCode(event.target.value.toUpperCase().slice(0, 6))} placeholder="CONTOH: C12B94" maxLength={6} /><button onClick={() => void joinLdrRoom()}>Masuk</button></div></div></div>}</section>
+    <section className="mode-choice" aria-label="Pilih mode photobooth"><button className={mode === "langsung" ? "active" : ""} onClick={() => setMode("langsung")}><span>SOLO / BARENG</span><b>Satu perangkat</b><small>Foto sendiri atau bersama teman di tempat yang sama.</small></button><button className={mode === "ldr" ? "active" : ""} onClick={() => setMode("ldr")}><span>LDR MODE</span><b>Jauh tetap satu frame</b><small>Buat room untuk 2–4 orang dan foto bersama dari tempat berbeda.</small></button>{mode === "ldr" && <div className="ldr-config"><span>Berapa orang?</span>{[2,3,4].map((count) => <button key={count} className={roomSize === count ? "active" : ""} onClick={() => setRoomSize(count)}>{count} orang</button>)}<button className="create-room" onClick={() => void createLdrRoom()}>{sessionReady ? "Buat room" : "Menyiapkan room"}</button>{roomCode && <strong className="room-code">Kode room: {roomCode}</strong>}<div className="join-room"><label htmlFor="invite-code">Sudah punya kode?</label><div><input id="invite-code" value={inviteCode} onChange={(event) => setInviteCode(event.target.value.toUpperCase().slice(0, 12))} placeholder="CONTOH: C12B94" maxLength={12} /><button onClick={() => void joinLdrRoom()}>Masuk</button></div></div></div>}</section>
     <section className="galaxy-studio" id="studio" aria-label="Studio Galaxy Photobooth">
       <section className="capture-console"><div className="console-head"><div><span className="module-label">01 · FOTO</span><h2>Ruang kamera</h2></div><span className="shot-count">{roomId ? completedPhotoCount : photos.length}/{totalSlots} FOTO</span></div><div className="mode-tabs"><button className={cameraOn ? "active" : ""} onClick={startCamera}>Kamera</button><button onClick={() => inputRef.current?.click()}>Upload</button><button onClick={useExamples}>Contoh</button></div><div className="camera-stage">{cameraOn && <video className="galaxy-camera" ref={videoRef} autoPlay playsInline muted />}<div aria-hidden="true" className="star-layer" /><span className="corner north-west" /><span className="corner north-east" /><span className="corner south-west" /><span className="corner south-east" />{!cameraOn && <div className="camera-empty"><span className="orbit-orb" aria-hidden="true" /><b>SIAP MELUNCUR?</b><p>Nyalakan kamera atau pilih foto dari galeri.</p></div>}<span className="camera-badge">{cameraOn ? "KAMERA AKTIF" : "MODE PRIVAT"}</span></div><div className="capture-tools"><button onClick={startCamera}>Mulai kamera</button><button>Timer 3 dtk</button><button>Mirror aktif</button></div><div className="capture-main"><button className="clear-action" onClick={() => { setPhotos([]); notify("Semua foto dihapus."); }}>Bersihkan</button><input ref={inputRef} type="file" accept="image/*" multiple hidden onChange={uploadPhotos} /><button className="upload-action" onClick={() => inputRef.current?.click()}>Upload foto</button><button className="snap-action" onClick={captureShot}>Ambil foto <span aria-hidden="true" /></button></div><div className="frame-strip" aria-label="Slot foto yang akan dipakai">{slots.map((photo, index) => <button key={`${photo}-${index}`} className={`frame-slot ${photo ? "filled" : ""}`} onClick={() => photo && setPhotos((current) => current.filter((_, slotIndex) => slotIndex !== index))} aria-label={photo ? `Hapus foto ${index + 1}` : `Slot foto ${index + 1} kosong`}><span>{isImageSource(photo) ? <img src={photo} alt="" /> : photo ? `0${index + 1}` : `+ ${index + 1}`}</span></button>)}</div><p className="console-tip">Ketuk slot yang sudah terisi untuk menghapus dan foto ulang.</p>{roomId && <div className="ldr-live"><div><span>ROOM {roomCode}</span><b>{syncedPhotos.length} foto kebaca di orbit</b></div><div className="ldr-photo-grid">{syncedPhotos.length ? syncedPhotos.map((photo) => <img key={`${photo.user_id}-${photo.photo_index}`} src={photo.photo_data} alt="Foto teman di room" />) : <p>Belum ada foto masuk dari teman. Begitu dia jepret, muncul di sini.</p>}</div></div>}</section>
       <section className="strip-column" aria-label="Preview strip foto"><p className="module-label">PREVIEW LANGSUNG</p><GalaxyStrip photos={previewSlots} template={template} filter={filter} stickers={stickers} /><p>Ubah gaya di panel kanan. Foto asli akan terlihat di sini dan ikut masuk ke file PNG.</p></section>
-      <section className="style-console"><div className="console-head"><div><span className="module-label">02 · GAYA STRIP</span><h2>Pilih semesta</h2></div><span className="style-count">{TEMPLATES.length} GAYA</span></div><div className="format-row"><span>Jumlah foto</span><div><button className={stripSize === "three" ? "active" : ""} onClick={() => { setStripSize("three"); setPhotos((current) => current.slice(0, 3)); }}>3 foto</button><button className={stripSize === "four" ? "active" : ""} onClick={() => setStripSize("four")}>4 foto</button></div></div><div className="template-grid">{TEMPLATES.map((item) => <button key={item.id} className={`template-card ${item.id === templateId ? "selected" : ""}`} onClick={() => setTemplateId(item.id)}><TemplateThumb template={item} /><span><b>{item.name}</b><small>{item.caption}</small></span></button>)}</div><div className="finish-row"><span>Tampilan foto</span><div>{FILTERS.map((item) => <button key={item.id} className={filter === item.id ? "active" : ""} onClick={() => setFilter(item.id)}><b>{item.name}</b><small>{item.vibe}</small></button>)}</div></div><div className="sticker-row"><span>Sticker kosmik <small>{STICKERS.length} pilihan</small></span><div className="sticker-groups">{STICKER_GROUPS.map((group) => <section key={group.label}><b>{group.label}</b><div>{group.items.map((sticker) => <button key={sticker} className={stickers.includes(sticker) ? "active" : ""} onClick={() => toggleSticker(sticker)} aria-label={`Tambah atau hapus stiker ${sticker}`}>{sticker}</button>)}</div></section>)}</div></div><div className="style-footer"><a href={TRAKTEER_URL} target="_blank" rel="noreferrer" className="support-card"><span aria-hidden="true" className="support-spark" /><span><b>Dukung Galaxy</b><small>Trakteer membantu fitur baru tetap hidup.</small></span><strong>↗</strong></a><button className="download-action" disabled={!canExport || exporting} onClick={() => void openPayment()}>{canExport ? "Buka unduhan · Rp5.000" : `Isi ${totalSlots - completedPhotoCount} foto lagi`}</button></div></section>
+      <section className="style-console"><div className="console-head"><div><span className="module-label">02 · GAYA STRIP</span><h2>Pilih semesta</h2></div><span className="style-count">{TEMPLATES.length} GAYA</span></div><div className="format-row"><span>Jumlah foto</span><div><button disabled={Boolean(roomId)} className={stripSize === "three" ? "active" : ""} onClick={() => { setStripSize("three"); setPhotos((current) => current.slice(0, 3)); }}>3 foto</button><button disabled={Boolean(roomId)} className={stripSize === "four" ? "active" : ""} onClick={() => setStripSize("four")}>4 foto</button></div></div><div className="template-grid">{TEMPLATES.map((item) => <button key={item.id} className={`template-card ${item.id === templateId ? "selected" : ""}`} onClick={() => setTemplateId(item.id)}><TemplateThumb template={item} /><span><b>{item.name}</b><small>{item.caption}</small></span></button>)}</div><div className="finish-row"><span>Tampilan foto</span><div>{FILTERS.map((item) => <button key={item.id} className={filter === item.id ? "active" : ""} onClick={() => setFilter(item.id)}><b>{item.name}</b><small>{item.vibe}</small></button>)}</div></div><div className="sticker-row"><span>Sticker kosmik <small>{STICKERS.length} pilihan</small></span><div className="sticker-groups">{STICKER_GROUPS.map((group) => <section key={group.label}><b>{group.label}</b><div>{group.items.map((sticker) => <button key={sticker} className={stickers.includes(sticker) ? "active" : ""} onClick={() => toggleSticker(sticker)} aria-label={`Tambah atau hapus stiker ${sticker}`}>{sticker}</button>)}</div></section>)}</div></div><div className="style-footer"><a href={TRAKTEER_URL} target="_blank" rel="noreferrer" className="support-card"><span aria-hidden="true" className="support-spark" /><span><b>Dukung Galaxy</b><small>Trakteer membantu fitur baru tetap hidup.</small></span><strong>↗</strong></a><button className="download-action" disabled={!canExport || exporting} onClick={() => void openPayment()}>{canExport ? "Buka unduhan · Rp5.000" : `Isi ${totalSlots - completedPhotoCount} foto lagi`}</button></div></section>
     </section>
     <footer className="galaxy-footer"><span>GALAXY PHOTOBOOTH · DIBUAT UNTUK MOMEN KECIL</span><a href={TRAKTEER_URL} target="_blank" rel="noreferrer">Dukung pengembangan</a></footer>{paymentOpen && <div className="paywall" role="dialog" aria-modal="true" aria-labelledby="paywall-title"><div className="paywall-card"><button className="paywall-close" onClick={() => setPaymentOpen(false)} aria-label="Tutup pembayaran">×</button><p className="module-label">GALAXY EXPORT PASS</p><h2 id="paywall-title">Buka strip PNG<br />sebesar Rp5.000</h2><p>Bayar tepat Rp5.000 di Trakteer. Tulis kode berikut pada pesan dukungan agar webhook membuka unduhanmu otomatis.</p><button className="payment-reference" onClick={() => void copyPaymentReference()}>GALAXY-{paymentReference || "MENUNGGU"}<span>Salin</span></button><a href={TRAKTEER_TIP_URL} target="_blank" rel="noreferrer" className="paywall-pay" onClick={() => void copyPaymentReference()}>Bayar di Trakteer · kode disalin <span aria-hidden="true">↗</span></a><p className="payment-wait">{paymentStatus === "paid" ? "Pembayaran diterima." : "Menunggu verifikasi pembayaran otomatis…"}</p></div></div>}<GalaxyAccount open={accountOpen} onClose={() => setAccountOpen(false)} onAuthChange={setAccountEmail} />{toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
   </main>;

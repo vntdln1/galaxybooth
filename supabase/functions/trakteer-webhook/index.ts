@@ -2,6 +2,13 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 
 const codePattern = /GALAXY-([A-Z0-9]{8})/i;
 
+function timingSafeEqual(left: string, right: string) {
+  if (left.length !== right.length) return false;
+  let mismatch = 0;
+  for (let index = 0; index < left.length; index += 1) mismatch |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  return mismatch === 0;
+}
+
 Deno.serve(async (request) => {
   if (request.method !== "POST") {
     return Response.json({ error: "method_not_allowed" }, { status: 405 });
@@ -12,7 +19,8 @@ Deno.serve(async (request) => {
     return Response.json({ error: "webhook_not_configured" }, { status: 503 });
   }
 
-  if (request.headers.get("x-webhook-token") !== webhookToken) {
+  const requestToken = request.headers.get("x-webhook-token") ?? "";
+  if (!timingSafeEqual(requestToken, webhookToken)) {
     return Response.json({ error: "invalid_webhook_token" }, { status: 401 });
   }
 
@@ -28,10 +36,15 @@ Deno.serve(async (request) => {
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
   );
 
-  const transactionId = typeof payload.transaction_id === "string" ? payload.transaction_id : null;
-  const price = Number(payload.price ?? 0);
+  const transactionId = typeof payload.transaction_id === "string" ? payload.transaction_id.trim() : "";
+  const price = Number(payload.price);
+  const eventType = typeof payload.type === "string" ? payload.type : "";
   const message = typeof payload.supporter_message === "string" ? payload.supporter_message : "";
   const reference = message.match(codePattern)?.[1]?.toUpperCase();
+
+  if (!transactionId || transactionId.length > 128 || !Number.isSafeInteger(price) || price < 0) {
+    return Response.json({ error: "invalid_event_payload" }, { status: 400 });
+  }
 
   const { error: eventError } = await admin.from("galaxy_payment_events").upsert(
     {
@@ -44,7 +57,7 @@ Deno.serve(async (request) => {
   );
   if (eventError) return Response.json({ error: "event_store_failed" }, { status: 500 });
 
-  if (payload.type !== "tip" || price < 5000 || !reference) {
+  if (eventType !== "tip" || price < 5000 || !reference) {
     return Response.json({ ok: true, action: "ignored" });
   }
 
