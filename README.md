@@ -1,6 +1,6 @@
 # Galaxy Photobooth
 
-Photobooth online bertema galaksi untuk kamera atau upload foto, template strip, stiker, LDR room realtime, kode redeem, dan export PNG.
+Photobooth online bertema galaksi untuk kamera atau upload foto, template strip, stiker, Multiplayer room realtime, kode redeem, dan export PNG.
 
 ## Stack
 
