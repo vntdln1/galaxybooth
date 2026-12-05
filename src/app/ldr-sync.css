@@ -1,0 +1,6 @@
+.ldr-live { margin-top:16px; padding:12px; border:1px solid rgba(109,230,245,.34); border-radius:12px; background:rgba(9,25,55,.62); }
+.ldr-live > div:first-child { display:flex; justify-content:space-between; gap:12px; color:#8CE9F1; font-size:10px; }
+.ldr-live > div:first-child b { color:#D5DAEF; font-weight:500; }
+.ldr-photo-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-top:10px; }
+.ldr-photo-grid img { width:100%; aspect-ratio:1; object-fit:cover; border-radius:7px; }
+.ldr-photo-grid p { grid-column:1/-1; margin:2px 0; color:#AEB9D5; font-size:10px; line-height:1.45; }

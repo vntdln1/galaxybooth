@@ -1,0 +1,4 @@
+.strip-photo { height:auto; aspect-ratio:4 / 3; background:#151B35; }
+.strip-photo img { object-fit:contain; background:#151B35; }
+.frame-slot img { object-fit:contain; background:#11182F; }
+.ldr-photo-grid img { object-fit:contain; background:#11182F; }
