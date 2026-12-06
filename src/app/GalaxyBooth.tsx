@@ -11,6 +11,7 @@ type FilterId = "natural" | "hd-glow" | "soft-focus" | "doll-glow" | "soft-pink"
 type Template = { id: TemplateId; name: string; caption: string; accent: string; paper: string; ink: string };
 
 const TRAKTEER_URL = "https://trakteer.id/vnmr0day";
+const TRAKTEER_TIP_URL = "https://trakteer.id/vnmr0day/tip";
 const TEMPLATES: Template[] = [
   { id: "nebula", name: "Nebula Pop", caption: "Ungu galaksi dengan kilau nebula", accent: "#C084FC", paper: "#F8F2FF", ink: "#241044" },
   { id: "lunar", name: "Lunar Note", caption: "Catatan bulan yang bersih dan lembut", accent: "#F5D78E", paper: "#FFF9E8", ink: "#3A2D0F" },
@@ -64,6 +65,7 @@ export default function GalaxyBooth() {
   const [stickers, setStickers] = useState<string[]>([]);
   const [paymentOpen, setPaymentOpen] = useState(false);
   const [orderId, setOrderId] = useState("");
+  const [paymentReference, setPaymentReference] = useState("");
   const [paymentStatus, setPaymentStatus] = useState<"idle" | "waiting" | "paid">("idle");
   const [accountOpen, setAccountOpen] = useState(false);
   const [accountEmail, setAccountEmail] = useState<string | null>(null);
@@ -205,32 +207,22 @@ export default function GalaxyBooth() {
       if (error) throw error;
       const order = Array.isArray(data) ? data[0] : data;
       setOrderId(order?.id ?? "");
+      setPaymentReference(order?.reference_code ?? "");
       setPaymentStatus("waiting");
       setPaymentOpen(true);
     } catch (error) {
       notify(error instanceof Error ? error.message : "Order pembayaran belum dapat dibuat.");
     }
   };
-  const startTrakteerCheckout = async () => {
-    if (!orderId) return;
+  const openTrakteerPayment = async () => {
+    if (!paymentReference) return;
     try {
-      notify("Menyiapkan checkout QRIS…");
-      if (!supabase) throw new Error("Supabase belum dikonfigurasi.");
-      const { data: sessionData } = await supabase.auth.getSession();
-      const accessToken = sessionData.session?.access_token;
-      if (!accessToken) throw new Error("Sesi pembayaran belum siap. Coba lagi.");
-      const response = await fetch("/api/trakteer-checkout", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ order_id: orderId, access_token: accessToken }),
-      });
-      const data = await response.json() as { checkout_url?: unknown; error?: unknown };
-      if (!response.ok) throw new Error(typeof data.error === "string" ? data.error : "Checkout Trakteer belum tersedia.");
-      const checkoutUrl = typeof data.checkout_url === "string" ? data.checkout_url : "";
-      if (!checkoutUrl.startsWith("https://")) throw new Error("Checkout Trakteer belum tersedia.");
-      window.location.assign(checkoutUrl);
-    } catch (error) {
-      notify(error instanceof Error ? error.message : "Checkout Trakteer belum dapat dibuat.");
+      await navigator.clipboard?.writeText(`GALAXY-${paymentReference}`);
+      window.open(TRAKTEER_TIP_URL, "_blank", "noopener,noreferrer");
+      notify("Kode Galaxy sudah disalin. Tempel di kolom pesan Trakteer supaya unduhan kebuka otomatis.");
+    } catch {
+      window.open(TRAKTEER_TIP_URL, "_blank", "noopener,noreferrer");
+      notify("Salin kode Galaxy di bawah, lalu tempel di pesan Trakteer.");
     }
   };
   useEffect(() => {
@@ -332,7 +324,7 @@ export default function GalaxyBooth() {
       <section className="strip-column" aria-label="Preview strip foto"><p className="module-label">PREVIEW LANGSUNG</p><GalaxyStrip photos={previewSlots} template={template} filter={filter} stickers={stickers} /><p>Ubah gaya di panel kanan. Foto asli akan terlihat di sini dan ikut masuk ke file PNG.</p></section>
       <section className="style-console"><div className="console-head"><div><span className="module-label">02 · GAYA STRIP</span><h2>Pilih semesta</h2></div><span className="style-count">{TEMPLATES.length} GAYA</span></div><div className="format-row"><span>Jumlah foto</span><div><button disabled={Boolean(roomId)} className={stripSize === "three" ? "active" : ""} onClick={() => { setStripSize("three"); setPhotos((current) => current.slice(0, 3)); }}>3 foto</button><button disabled={Boolean(roomId)} className={stripSize === "four" ? "active" : ""} onClick={() => setStripSize("four")}>4 foto</button></div></div><div className="template-grid">{TEMPLATES.map((item) => <button key={item.id} className={`template-card ${item.id === templateId ? "selected" : ""}`} onClick={() => setTemplateId(item.id)}><TemplateThumb template={item} /><span><b>{item.name}</b><small>{item.caption}</small></span></button>)}</div><div className="finish-row"><span>Tampilan foto</span><div>{FILTERS.map((item) => <button key={item.id} className={filter === item.id ? "active" : ""} onClick={() => setFilter(item.id)}><b>{item.name}</b><small>{item.vibe}</small></button>)}</div></div><div className="sticker-row"><span>Sticker kosmik <small>{STICKERS.length} pilihan</small></span><div className="sticker-groups">{STICKER_GROUPS.map((group) => <section key={group.label}><b>{group.label}</b><div>{group.items.map((sticker) => <button key={sticker} className={stickers.includes(sticker) ? "active" : ""} onClick={() => toggleSticker(sticker)} aria-label={`Tambah atau hapus stiker ${sticker}`}>{sticker}</button>)}</div></section>)}</div></div><div className="style-footer"><a href={TRAKTEER_URL} target="_blank" rel="noreferrer" className="support-card"><span aria-hidden="true" className="support-spark" /><span><b>Dukung Galaxy</b><small>Trakteer membantu fitur baru tetap hidup.</small></span><strong>↗</strong></a><button className="download-action" disabled={!canExport || exporting} onClick={() => void openPayment()}>{canExport ? "Buka unduhan · Rp5.000" : `Isi ${totalSlots - completedPhotoCount} foto lagi`}</button></div></section>
     </section>
-    <footer className="galaxy-footer"><span>GALAXY PHOTOBOOTH · DIBUAT UNTUK MOMEN KECIL</span><a href={TRAKTEER_URL} target="_blank" rel="noreferrer">Dukung pengembangan</a></footer>{paymentOpen && <div className="paywall" role="dialog" aria-modal="true" aria-labelledby="paywall-title"><div className="paywall-card"><button className="paywall-close" onClick={() => setPaymentOpen(false)} aria-label="Tutup pembayaran">×</button><p className="module-label">GALAXY EXPORT PASS</p><h2 id="paywall-title">Buka strip PNG<br />sebesar Rp5.000</h2><p>Klik sekali untuk membuka checkout QRIS Trakteer. Kode transaksi Galaxy sudah dimasukkan otomatis di sana, jadi tidak perlu salin atau ketik apa pun.</p><button className="paywall-pay" onClick={() => void startTrakteerCheckout()}>Bayar QRIS di Trakteer <span aria-hidden="true">↗</span></button><p className="payment-wait">{paymentStatus === "paid" ? "Pembayaran diterima." : "Menunggu verifikasi pembayaran otomatis…"}</p></div></div>}<GalaxyAccount open={accountOpen} onClose={() => setAccountOpen(false)} onAuthChange={setAccountEmail} />{toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
+    <footer className="galaxy-footer"><span>GALAXY PHOTOBOOTH · DIBUAT UNTUK MOMEN KECIL</span><a href={TRAKTEER_URL} target="_blank" rel="noreferrer">Dukung pengembangan</a></footer>{paymentOpen && <div className="paywall" role="dialog" aria-modal="true" aria-labelledby="paywall-title"><div className="paywall-card"><button className="paywall-close" onClick={() => setPaymentOpen(false)} aria-label="Tutup pembayaran">×</button><p className="module-label">GALAXY EXPORT PASS</p><h2 id="paywall-title">Buka strip PNG<br />sebesar Rp5.000</h2><p>Bayar tepat Rp5.000 di Trakteer. Kode Galaxy sudah disalin saat kamu klik tombol, lalu tempel di kolom pesan Trakteer agar unduhan terbuka otomatis.</p><button className="payment-reference" onClick={() => void navigator.clipboard?.writeText(`GALAXY-${paymentReference}`)}>GALAXY-{paymentReference || "MENUNGGU"}<span>Salin lagi</span></button><button className="paywall-pay" onClick={() => void openTrakteerPayment()}>Lanjut ke Trakteer <span aria-hidden="true">↗</span></button><p className="payment-wait">{paymentStatus === "paid" ? "Pembayaran diterima." : "Menunggu verifikasi pembayaran otomatis…"}</p></div></div>}<GalaxyAccount open={accountOpen} onClose={() => setAccountOpen(false)} onAuthChange={setAccountEmail} />{toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
   </main>;
 }
 
