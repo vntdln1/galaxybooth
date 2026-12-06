@@ -214,6 +214,7 @@ export default function GalaxyBooth() {
   const startTrakteerCheckout = async () => {
     if (!orderId) return;
     try {
+      notify("Menyiapkan checkout QRIS…");
       if (!supabase) throw new Error("Supabase belum dikonfigurasi.");
       const { data: sessionData } = await supabase.auth.getSession();
       const accessToken = sessionData.session?.access_token;
