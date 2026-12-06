@@ -1,6 +1,7 @@
 export type StripSize = "three" | "four";
 
-const sizeFor = (stripSize: StripSize) => (stripSize === "three" ? 3 : 4);
+export const stripSizeNumber = (stripSize: StripSize): 3 | 4 => stripSize === "three" ? 3 : 4;
+const sizeFor = stripSizeNumber;
 
 export function nextPhotoSlots(
   photos: string[],

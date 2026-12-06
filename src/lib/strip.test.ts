@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { canAdvance, isImageSource, nextPhotoSlots } from "./strip";
+import { canAdvance, isImageSource, nextPhotoSlots, stripSizeNumber } from "./strip";
+
+describe("strip size for Supabase", () => {
+  it("sends an integer smallint rather than the UI labels", () => {
+    expect(stripSizeNumber("three")).toBe(3);
+    expect(stripSizeNumber("four")).toBe(4);
+  });
+});
 
 describe("nextPhotoSlots", () => {
   it("adds a new photo until the selected strip is full", () => {

@@ -1,4 +1,8 @@
-.strip-photo { height:auto; aspect-ratio:4 / 3; background:#151B35; }
-.strip-photo img { object-fit:contain; background:#151B35; }
+.frame-slot-group { min-width:0; display:grid; align-content:start; gap:6px; }
+.frame-slot-group .frame-slot { width:100%; min-width:0; }
+.rotate-slot { width:100%; min-height:44px; padding:4px; border:1px solid #7686b5; border-radius:8px; background:#192346; color:#e7ebff; font-size:11px; font-weight:700; touch-action:manipulation; }
+.rotate-slot:active { background:#344c7b; }
+.strip-photo { position:relative; min-height:0; height:auto; aspect-ratio:744 / 420; background:#151B35; }
+.strip-photo img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#151B35; }
 .frame-slot img { object-fit:contain; background:#11182F; }
 .ldr-photo-grid img { object-fit:contain; background:#11182F; }
