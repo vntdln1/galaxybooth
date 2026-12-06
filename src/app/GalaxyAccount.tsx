@@ -7,9 +7,10 @@ type Props = {
   open: boolean;
   onClose: () => void;
   onAuthChange: (email: string | null) => void;
+  onRedeem: () => void;
 };
 
-export default function GalaxyAccount({ open, onClose, onAuthChange }: Props) {
+export default function GalaxyAccount({ open, onClose, onAuthChange, onRedeem }: Props) {
   const [mode, setMode] = useState<"login" | "signup">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -76,9 +77,10 @@ export default function GalaxyAccount({ open, onClose, onAuthChange }: Props) {
       const { data, error } = await supabase.rpc("galaxy_redeem_code", { redeem_input: redeemCode });
       if (error) throw error;
       const benefit = Array.isArray(data) ? data[0] : data;
-      if (benefit?.benefit === "day_pass") setMessage("Mantap. Free pass kamu lagi aktif 24 jam.");
+      if (benefit?.benefit === "day_pass") setMessage("Mantap. Free pass kamu aktif; hitungan mundurnya tampil di tombol unduh.");
       else setMessage(`Yeay. Dapat ${benefit?.remaining_free_exports ?? 0} export gratis.`);
       setRedeemCode("");
+      onRedeem();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Kode belum bisa dipakai.");
     } finally {

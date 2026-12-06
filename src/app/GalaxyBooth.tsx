@@ -4,6 +4,7 @@
 import { type ChangeEvent, type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import { canAdvance, isImageSource, nextPhotoSlots, type StripSize } from "@/lib/strip";
 import { isSupabaseConfigured, supabase } from "@/lib/supabase";
+import { entitlementLabel, fitInside, frameTreatment, downloadReady, type Redemption } from "@/lib/booth-presentation";
 import GalaxyAccount from "./GalaxyAccount";
 
 type TemplateId = "nebula" | "lunar" | "aurora" | "cosmic" | "orbit" | "stardust" | "nova" | "void";
@@ -67,6 +68,9 @@ export default function GalaxyBooth() {
   const [orderId, setOrderId] = useState("");
   const [paymentReference, setPaymentReference] = useState("");
   const [paymentStatus, setPaymentStatus] = useState<"idle" | "waiting" | "paid">("idle");
+  const [downloadUrl, setDownloadUrl] = useState("");
+  const [redemptions, setRedemptions] = useState<Redemption[]>([]);
+  const [now, setNow] = useState(0);
   const [accountOpen, setAccountOpen] = useState(false);
   const [accountEmail, setAccountEmail] = useState<string | null>(null);
   const [toast, setToast] = useState("");
@@ -74,19 +78,40 @@ export default function GalaxyBooth() {
   const inputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const downloadRef = useRef<HTMLAnchorElement>(null);
   const totalSlots = stripSize === "four" ? 4 : 3;
   const template = TEMPLATES.find((item) => item.id === templateId) ?? TEMPLATES[0];
   const slots = useMemo(() => Array.from({ length: totalSlots }, (_, index) => photos[index] ?? ""), [photos, totalSlots]);
   const previewSlots = useMemo(() => roomId ? Array.from({ length: totalSlots }, (_, index) => syncedPhotos.find((photo) => photo.strip_slot === index + 1)?.photo_data ?? "") : slots, [roomId, syncedPhotos, slots, totalSlots]);
   const canExport = canAdvance(roomId ? previewSlots : photos, stripSize);
   const completedPhotoCount = (roomId ? previewSlots : photos).filter(Boolean).length;
+  const freeLabel = entitlementLabel(redemptions, now);
   const notify = (message: string) => { setToast(message); window.setTimeout(() => setToast(""), 3200); };
+  const refreshEntitlements = async () => {
+    if (!supabase) return;
+    const { data: session } = await supabase.auth.getUser();
+    if (!session.user || session.user.is_anonymous) { setRedemptions([]); return; }
+    const { data, error } = await supabase.from("galaxy_redeem_redemptions").select("benefit,pass_expires_at,remaining_free_exports");
+    if (error) { notify("Status redeem belum bisa dimuat. Coba buka akun lagi."); return; }
+    setRedemptions((data ?? []) as Redemption[]);
+    setNow(Date.now());
+  };
+  useEffect(() => {
+    const initial = window.setTimeout(() => void refreshEntitlements(), 0);
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    const { data: listener } = supabase?.auth.onAuthStateChange(() => { window.setTimeout(() => void refreshEntitlements(), 0); }) ?? { data: null };
+    return () => { window.clearTimeout(initial); window.clearInterval(timer); listener?.subscription.unsubscribe(); };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- refresh runs on mount and auth changes.
+  useEffect(() => {
+    if (cameraOn && videoRef.current && streamRef.current) videoRef.current.srcObject = streamRef.current;
+  }, [cameraOn]);
+  useEffect(() => () => { streamRef.current?.getTracks().forEach((track) => track.stop()); }, []);
 
   const startCamera = async () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+      streamRef.current?.getTracks().forEach((track) => track.stop());
       streamRef.current = stream;
-      if (videoRef.current) videoRef.current.srcObject = stream;
       setCameraOn(true);
       notify("Kamera siap. Ambil momenmu.");
     } catch { notify("Izin kamera belum diberikan. Kamu tetap bisa upload foto."); }
@@ -169,13 +194,13 @@ export default function GalaxyBooth() {
       canvas.height = 190 + totalSlots * (exportPhotoHeight + exportPhotoGap) + 110;
       const context = canvas.getContext("2d"); if (!context) return;
       context.fillStyle = template.paper; context.fillRect(0, 0, canvas.width, canvas.height);
-      context.fillStyle = template.ink; context.fillRect(38, 38, 824, canvas.height - 76);
+      drawStripFrame(context, template, canvas.width, canvas.height);
       context.fillStyle = template.accent; context.font = "700 34px Arial"; context.fillText("GALAXY", 78, 98);
       context.fillStyle = template.paper; context.font = "18px Arial"; context.fillText("PHOTOBOOTH · INDONESIA", 78, 128);
       for (const [index, photo] of previewSlots.entries()) {
         const y = 165 + index * (exportPhotoHeight + exportPhotoGap);
         context.fillStyle = photo ? template.accent : "#48556D"; context.fillRect(78, y, 744, exportPhotoHeight);
-        if (isImageSource(photo)) { const image = await loadImage(photo).catch(() => null); if (image) { context.filter = canvasFilter(filter); drawContain(context, image, 78, y, 744, exportPhotoHeight); context.filter = "none"; continue; } }
+        if (isImageSource(photo)) { const image = await loadImage(photo).catch(() => null); if (image) { context.save(); context.beginPath(); context.roundRect(78, y, 744, exportPhotoHeight, frameTreatment(template.id).radius); context.clip(); context.filter = canvasFilter(filter); drawContain(context, image, 78, y, 744, exportPhotoHeight); context.restore(); drawPhotoFrame(context, template, 78, y, 744, exportPhotoHeight); continue; } }
         context.fillStyle = template.ink; context.font = "700 72px Arial"; context.fillText(photo ? `0${index + 1}` : "?", 408, y + exportPhotoHeight / 2 + 24);
       }
       stickers.forEach((sticker, index) => {
@@ -186,7 +211,14 @@ export default function GalaxyBooth() {
       context.fillStyle = template.paper;
       context.font = "18px Arial";
       context.fillText("DIBUAT DI GALAXY PHOTOBOOTH", 78, canvas.height - 74);
-      const link = document.createElement("a"); link.href = canvas.toDataURL("image/png"); link.download = "galaxy-photobooth-strip.png"; link.click(); notify("Strip Galaxy sedang diunduh.");
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (!blob) throw new Error("File strip belum dapat dibuat.");
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+      setDownloadUrl(URL.createObjectURL(blob));
+      notify("Strip siap. Ketuk Simpan strip PNG di bawah untuk menyimpan file.");
+      window.setTimeout(() => downloadRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }), 50);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Gagal menyiapkan gambar. Coba lagi.");
     } finally { setExporting(false); }
   };
   const openPayment = async () => {
@@ -197,7 +229,8 @@ export default function GalaxyBooth() {
       const { data: claim, error: claimError } = await supabase.rpc("galaxy_claim_free_export");
       if (claimError) throw claimError;
       if (claim?.granted) {
-        notify(claim.benefit === "day_pass" ? "Free pass lagi nyala. Strip langsung turun." : `Satu jatah free kepakai. Sisa ${claim.remaining ?? 0}.`);
+        notify(claim.benefit === "day_pass" ? "Free pass aktif. File lagi disiapin." : `Satu jatah free kepakai. Sisa ${claim.remaining ?? 0}.`);
+        void refreshEntitlements();
         void exportStrip();
         return;
       }
@@ -214,17 +247,6 @@ export default function GalaxyBooth() {
       notify(error instanceof Error ? error.message : "Order pembayaran belum dapat dibuat.");
     }
   };
-  const openTrakteerPayment = async () => {
-    if (!paymentReference) return;
-    try {
-      await navigator.clipboard?.writeText(`GALAXY-${paymentReference}`);
-      window.open(TRAKTEER_TIP_URL, "_blank", "noopener,noreferrer");
-      notify("Kode Galaxy sudah disalin. Tempel di kolom pesan Trakteer supaya unduhan kebuka otomatis.");
-    } catch {
-      window.open(TRAKTEER_TIP_URL, "_blank", "noopener,noreferrer");
-      notify("Salin kode Galaxy di bawah, lalu tempel di pesan Trakteer.");
-    }
-  };
   useEffect(() => {
     const client = supabase;
     if (!paymentOpen || !orderId || !client) return;
@@ -233,7 +255,7 @@ export default function GalaxyBooth() {
       if (data?.status === "paid") {
         setPaymentStatus("paid");
         setPaymentOpen(false);
-        notify("Pembayaran diterima. Strip sedang diunduh.");
+        notify("Pembayaran diterima. Gambar sedang disiapkan, lalu ketuk Simpan strip PNG.");
         void exportStrip();
       }
     };
@@ -322,9 +344,9 @@ export default function GalaxyBooth() {
     <section className="galaxy-studio" id="studio" aria-label="Studio Galaxy Photobooth">
       <section className="capture-console"><div className="console-head"><div><span className="module-label">01 · FOTO</span><h2>Ruang kamera</h2></div><span className="shot-count">{roomId ? completedPhotoCount : photos.length}/{totalSlots} FOTO</span></div><div className="mode-tabs"><button className={cameraOn ? "active" : ""} onClick={startCamera}>Kamera</button><button onClick={() => inputRef.current?.click()}>Upload</button><button onClick={useExamples}>Contoh</button></div><div className="camera-stage">{cameraOn && <video className={`galaxy-camera ${mirrorOn ? "mirrored" : ""}`} ref={videoRef} autoPlay playsInline muted />}<div aria-hidden="true" className="star-layer" /><span className="corner north-west" /><span className="corner north-east" /><span className="corner south-west" /><span className="corner south-east" />{!cameraOn && <div className="camera-empty"><span className="orbit-orb" aria-hidden="true" /><b>SIAP MELUNCUR?</b><p>Nyalakan kamera atau pilih foto dari galeri.</p></div>}<span className="camera-badge">{cameraOn ? "KAMERA AKTIF" : "MODE PRIVAT"}</span>{countdown !== null && <div className="countdown-orbit" aria-live="assertive">{countdown}</div>}</div><div className="capture-tools"><button onClick={() => setTimerSeconds((current) => current === 0 ? 3 : current === 3 ? 5 : 0)}>Timer: {timerSeconds === 0 ? "Off" : `${timerSeconds} dtk`}</button><button onClick={() => setMirrorOn((current) => !current)}>Mirror: {mirrorOn ? "Aktif" : "Off"}</button></div><div className="capture-main"><button className="clear-action" onClick={() => { setPhotos([]); notify("Semua foto dihapus."); }}>Bersihkan</button><input ref={inputRef} type="file" accept="image/*" multiple hidden onChange={uploadPhotos} /><button className="upload-action" onClick={() => inputRef.current?.click()}>Upload foto</button><button className="snap-action" onClick={() => void triggerCapture()}>{countdown !== null ? `Siap… ${countdown}` : "Ambil foto"} <span aria-hidden="true" /></button></div><div className="frame-strip" aria-label="Slot foto yang akan dipakai">{slots.map((photo, index) => <button key={`${photo}-${index}`} className={`frame-slot ${photo ? "filled" : ""}`} onClick={() => photo && setPhotos((current) => current.filter((_, slotIndex) => slotIndex !== index))} aria-label={photo ? `Hapus foto ${index + 1}` : `Slot foto ${index + 1} kosong`}><span>{isImageSource(photo) ? <img src={photo} alt="" /> : photo ? `0${index + 1}` : `+ ${index + 1}`}</span></button>)}</div><p className="console-tip">Ketuk slot yang sudah terisi untuk menghapus dan foto ulang.</p>{roomId && <div className="ldr-live"><div><span>ROOM {roomCode}</span><b>{syncedPhotos.length} foto kebaca di orbit</b></div><div className="ldr-photo-grid">{syncedPhotos.length ? syncedPhotos.map((photo) => <img key={`${photo.user_id}-${photo.photo_index}`} src={photo.photo_data} alt="Foto teman di room" />) : <p>Belum ada foto masuk dari teman. Begitu dia jepret, muncul di sini.</p>}</div></div>}</section>
       <section className="strip-column" aria-label="Preview strip foto"><p className="module-label">PREVIEW LANGSUNG</p><GalaxyStrip photos={previewSlots} template={template} filter={filter} stickers={stickers} /><p>Ubah gaya di panel kanan. Foto asli akan terlihat di sini dan ikut masuk ke file PNG.</p></section>
-      <section className="style-console"><div className="console-head"><div><span className="module-label">02 · GAYA STRIP</span><h2>Pilih semesta</h2></div><span className="style-count">{TEMPLATES.length} GAYA</span></div><div className="format-row"><span>Jumlah foto</span><div><button disabled={Boolean(roomId)} className={stripSize === "three" ? "active" : ""} onClick={() => { setStripSize("three"); setPhotos((current) => current.slice(0, 3)); }}>3 foto</button><button disabled={Boolean(roomId)} className={stripSize === "four" ? "active" : ""} onClick={() => setStripSize("four")}>4 foto</button></div></div><div className="template-grid">{TEMPLATES.map((item) => <button key={item.id} className={`template-card ${item.id === templateId ? "selected" : ""}`} onClick={() => setTemplateId(item.id)}><TemplateThumb template={item} /><span><b>{item.name}</b><small>{item.caption}</small></span></button>)}</div><div className="finish-row"><span>Tampilan foto</span><div>{FILTERS.map((item) => <button key={item.id} className={filter === item.id ? "active" : ""} onClick={() => setFilter(item.id)}><b>{item.name}</b><small>{item.vibe}</small></button>)}</div></div><div className="sticker-row"><span>Sticker kosmik <small>{STICKERS.length} pilihan</small></span><div className="sticker-groups">{STICKER_GROUPS.map((group) => <section key={group.label}><b>{group.label}</b><div>{group.items.map((sticker) => <button key={sticker} className={stickers.includes(sticker) ? "active" : ""} onClick={() => toggleSticker(sticker)} aria-label={`Tambah atau hapus stiker ${sticker}`}>{sticker}</button>)}</div></section>)}</div></div><div className="style-footer"><a href={TRAKTEER_URL} target="_blank" rel="noreferrer" className="support-card"><span aria-hidden="true" className="support-spark" /><span><b>Dukung Galaxy</b><small>Trakteer membantu fitur baru tetap hidup.</small></span><strong>↗</strong></a><button className="download-action" disabled={!canExport || exporting} onClick={() => void openPayment()}>{canExport ? "Buka unduhan · Rp5.000" : `Isi ${totalSlots - completedPhotoCount} foto lagi`}</button></div></section>
+      <section className="style-console"><div className="console-head"><div><span className="module-label">02 · GAYA STRIP</span><h2>Pilih semesta</h2></div><span className="style-count">{TEMPLATES.length} GAYA</span></div><div className="format-row"><span>Jumlah foto</span><div><button disabled={Boolean(roomId)} className={stripSize === "three" ? "active" : ""} onClick={() => { setStripSize("three"); setPhotos((current) => current.slice(0, 3)); }}>3 foto</button><button disabled={Boolean(roomId)} className={stripSize === "four" ? "active" : ""} onClick={() => setStripSize("four")}>4 foto</button></div></div><div className="template-grid">{TEMPLATES.map((item) => <button key={item.id} className={`template-card ${item.id === templateId ? "selected" : ""}`} onClick={() => setTemplateId(item.id)}><TemplateThumb template={item} /><span><b>{item.name}</b><small>{item.caption}</small></span></button>)}</div><div className="finish-row"><span>Tampilan foto</span><div>{FILTERS.map((item) => <button key={item.id} className={filter === item.id ? "active" : ""} onClick={() => setFilter(item.id)}><b>{item.name}</b><small>{item.vibe}</small></button>)}</div></div><div className="sticker-row"><span>Sticker kosmik <small>{STICKERS.length} pilihan</small></span><div className="sticker-groups">{STICKER_GROUPS.map((group) => <section key={group.label}><b>{group.label}</b><div>{group.items.map((sticker) => <button key={sticker} className={stickers.includes(sticker) ? "active" : ""} onClick={() => toggleSticker(sticker)} aria-label={`Tambah atau hapus stiker ${sticker}`}>{sticker}</button>)}</div></section>)}</div></div><div className="style-footer"><a href={TRAKTEER_URL} target="_blank" rel="noreferrer" className="support-card"><span aria-hidden="true" className="support-spark" /><span><b>Dukung Galaxy</b><small>Trakteer membantu fitur baru tetap hidup.</small></span><strong>↗</strong></a>{downloadReady(Boolean(downloadUrl), downloadUrl) ? <><a ref={downloadRef} className="download-action ready-download" href={downloadUrl} download="galaxy-photobooth-strip.png">Simpan strip PNG</a><a className="download-fallback" href={downloadUrl} target="_blank" rel="noreferrer">Di iPhone nggak tersimpan? Buka gambar, lalu tekan lama untuk Simpan.</a></> : <button className="download-action" disabled={!canExport || exporting} onClick={() => void openPayment()}>{canExport ? (exporting ? "Menyiapkan gambar…" : freeLabel ?? "Buka unduhan · Rp5.000") : `Isi ${totalSlots - completedPhotoCount} foto lagi${freeLabel ? ` · ${freeLabel}` : ""}`}</button>}</div></section>
     </section>
-    <footer className="galaxy-footer"><span>GALAXY PHOTOBOOTH · DIBUAT UNTUK MOMEN KECIL</span><a href={TRAKTEER_URL} target="_blank" rel="noreferrer">Dukung pengembangan</a></footer>{paymentOpen && <div className="paywall" role="dialog" aria-modal="true" aria-labelledby="paywall-title"><div className="paywall-card"><button className="paywall-close" onClick={() => setPaymentOpen(false)} aria-label="Tutup pembayaran">×</button><p className="module-label">GALAXY EXPORT PASS</p><h2 id="paywall-title">Buka strip PNG<br />sebesar Rp5.000</h2><p>Bayar tepat Rp5.000 di Trakteer. Kode Galaxy sudah disalin saat kamu klik tombol, lalu tempel di kolom pesan Trakteer agar unduhan terbuka otomatis.</p><button className="payment-reference" onClick={() => void navigator.clipboard?.writeText(`GALAXY-${paymentReference}`)}>GALAXY-{paymentReference || "MENUNGGU"}<span>Salin lagi</span></button><button className="paywall-pay" onClick={() => void openTrakteerPayment()}>Lanjut ke Trakteer <span aria-hidden="true">↗</span></button><p className="payment-wait">{paymentStatus === "paid" ? "Pembayaran diterima." : "Menunggu verifikasi pembayaran otomatis…"}</p></div></div>}<GalaxyAccount open={accountOpen} onClose={() => setAccountOpen(false)} onAuthChange={setAccountEmail} />{toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
+    <footer className="galaxy-footer"><span>GALAXY PHOTOBOOTH · DIBUAT UNTUK MOMEN KECIL</span><a href={TRAKTEER_URL} target="_blank" rel="noreferrer">Dukung pengembangan</a></footer>{paymentOpen && <div className="paywall" role="dialog" aria-modal="true" aria-labelledby="paywall-title"><div className="paywall-card"><button className="paywall-close" onClick={() => setPaymentOpen(false)} aria-label="Tutup pembayaran">×</button><p className="module-label">GALAXY EXPORT PASS</p><h2 id="paywall-title">Buka strip PNG<br />sebesar Rp5.000</h2><p>Bayar tepat Rp5.000 di Trakteer. Kode Galaxy sudah disalin saat kamu klik tombol, lalu tempel di kolom pesan Trakteer agar unduhan terbuka otomatis.</p><button className="payment-reference" onClick={() => void navigator.clipboard?.writeText(`GALAXY-${paymentReference}`)}>GALAXY-{paymentReference || "MENUNGGU"}<span>Salin lagi</span></button><a href={TRAKTEER_TIP_URL} target="_blank" rel="noreferrer" className="paywall-pay" onClick={() => { void navigator.clipboard?.writeText(`GALAXY-${paymentReference}`); }}>Lanjut ke Trakteer <span aria-hidden="true">↗</span></a><p className="payment-wait">{paymentStatus === "paid" ? "Pembayaran diterima." : "Menunggu verifikasi pembayaran otomatis…"}</p></div></div>}<GalaxyAccount open={accountOpen} onClose={() => setAccountOpen(false)} onAuthChange={setAccountEmail} onRedeem={() => void refreshEntitlements()} />{toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
   </main>;
 }
 
@@ -339,4 +361,39 @@ function canvasFilter(filter: FilterId) {
   };
   return filters[filter];
 }
-function drawContain(context: CanvasRenderingContext2D, image: HTMLImageElement, x: number, y: number, width: number, height: number) { const scale = Math.min(width / image.width, height / image.height); const imageWidth = image.width * scale; const imageHeight = image.height * scale; context.drawImage(image, x + (width - imageWidth) / 2, y + (height - imageHeight) / 2, imageWidth, imageHeight); }
+function drawStripFrame(context: CanvasRenderingContext2D, template: Template, width: number, height: number) {
+  const treatment = frameTreatment(template.id);
+  context.fillStyle = template.ink;
+  context.beginPath(); context.roundRect(38, 38, width - 76, height - 76, treatment.radius); context.fill();
+  context.save();
+  context.strokeStyle = template.accent;
+  context.lineWidth = treatment.border === "ridge" ? 12 : 5;
+  if (treatment.border === "dashed") context.setLineDash([16, 12]);
+  if (treatment.border === "dotted") context.setLineDash([2, 13]);
+  if (treatment.border === "gradient") {
+    const gradient = context.createLinearGradient(40, 40, width - 40, height - 40);
+    gradient.addColorStop(0, "#89F7FE"); gradient.addColorStop(.5, "#FBC2EB"); gradient.addColorStop(1, "#C2FFD8");
+    context.strokeStyle = gradient;
+  }
+  context.beginPath(); context.roundRect(48, 48, width - 96, height - 96, treatment.radius); context.stroke();
+  if (treatment.border === "double" || treatment.border === "solid") {
+    context.lineWidth = 2; context.beginPath(); context.roundRect(57, 57, width - 114, height - 114, treatment.radius); context.stroke();
+  }
+  if (treatment.border === "cut-corner") {
+    context.fillStyle = template.paper;
+    for (const [x, y] of [[38, 38], [width - 38, 38], [38, height - 38], [width - 38, height - 38]]) {
+      context.beginPath(); context.arc(x, y, 14, 0, Math.PI * 2); context.fill();
+    }
+  }
+  context.restore();
+}
+function drawPhotoFrame(context: CanvasRenderingContext2D, template: Template, x: number, y: number, width: number, height: number) {
+  context.save();
+  context.strokeStyle = template.accent; context.lineWidth = 7;
+  const treatment = frameTreatment(template.id);
+  if (treatment.border === "dashed") context.setLineDash([18, 12]);
+  if (treatment.border === "dotted") context.setLineDash([3, 10]);
+  context.beginPath(); context.roundRect(x + 3, y + 3, width - 6, height - 6, treatment.radius); context.stroke();
+  context.restore();
+}
+function drawContain(context: CanvasRenderingContext2D, image: HTMLImageElement, x: number, y: number, width: number, height: number) { const frame = fitInside(image.width, image.height, width, height); context.drawImage(image, x + frame.x, y + frame.y, frame.width, frame.height); }
