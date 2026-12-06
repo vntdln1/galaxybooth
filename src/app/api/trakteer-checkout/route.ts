@@ -22,7 +22,9 @@ async function createCheckout(reference: string) {
   const html = await pageResponse.text();
   const csrf = /(?<="csrf-token" content=")(.*?)(?=")/.exec(html)?.[0];
   const cookie = cookieHeader(pageResponse);
-  if (!pageResponse.ok || !csrf || !cookie) throw new Error("Trakteer sedang tidak dapat membuat checkout.");
+  if (!pageResponse.ok || !csrf || !cookie) {
+    throw new Error(`Trakteer checkout bootstrap gagal (status=${pageResponse.status}, csrf=${Boolean(csrf)}, cookie=${Boolean(cookie)}).`);
+  }
 
   const checkoutResponse = await fetch(`https://trakteer.id/pay/midtrans/${TRAKTEER_QRIS_METHOD}`, {
     method: "POST",
