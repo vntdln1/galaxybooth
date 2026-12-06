@@ -215,9 +215,17 @@ export default function GalaxyBooth() {
     if (!orderId) return;
     try {
       if (!supabase) throw new Error("Supabase belum dikonfigurasi.");
-      const { data, error } = await supabase.functions.invoke("trakteer-create-checkout", { body: { order_id: orderId } });
-      if (error) throw error;
-      const checkoutUrl = typeof data?.checkout_url === "string" ? data.checkout_url : "";
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData.session?.access_token;
+      if (!accessToken) throw new Error("Sesi pembayaran belum siap. Coba lagi.");
+      const response = await fetch("/api/trakteer-checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ order_id: orderId, access_token: accessToken }),
+      });
+      const data = await response.json() as { checkout_url?: unknown; error?: unknown };
+      if (!response.ok) throw new Error(typeof data.error === "string" ? data.error : "Checkout Trakteer belum tersedia.");
+      const checkoutUrl = typeof data.checkout_url === "string" ? data.checkout_url : "";
       if (!checkoutUrl.startsWith("https://")) throw new Error("Checkout Trakteer belum tersedia.");
       window.location.assign(checkoutUrl);
     } catch (error) {
