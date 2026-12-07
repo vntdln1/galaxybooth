@@ -5,6 +5,7 @@ import { type ChangeEvent, type CSSProperties, useEffect, useMemo, useRef, useSt
 import { canAdvance, isImageSource, stripSizeNumber, type StripSize } from "@/lib/strip";
 import { isSupabaseConfigured, supabase } from "@/lib/supabase";
 import { entitlementLabel, fitInside, frameTreatment, downloadReady, rotateDimensions, captureQuarterTurns, scaledPhotoSize, claimPreparedExport, safeErrorMessage, type Redemption } from "@/lib/booth-presentation";
+import { buildTrakteerPaymentUrl, pendingOrderIsActive } from "@/lib/trakteer-checkout";
 import GalaxyAccount from "./GalaxyAccount";
 
 type TemplateId = "nebula" | "lunar" | "aurora" | "cosmic" | "orbit" | "stardust" | "nova" | "void";
@@ -66,6 +67,7 @@ export default function GalaxyBooth() {
   const [paymentOpen, setPaymentOpen] = useState(false);
   const [orderId, setOrderId] = useState("");
   const [paymentReference, setPaymentReference] = useState("");
+  const [paymentExpiresAt, setPaymentExpiresAt] = useState("");
   const [paymentStatus, setPaymentStatus] = useState<"idle" | "waiting" | "paid">("idle");
   const [downloadUrl, setDownloadUrl] = useState("");
   const [exportSnapshot, setExportSnapshot] = useState<{ photos: string[]; templateId: TemplateId; filter: FilterId; stickers: string[] } | null>(null);
@@ -245,10 +247,18 @@ export default function GalaxyBooth() {
   useEffect(() => {
     if (paymentStatus === "paid" && canExport && !downloadUrl && !preparedBlobRef.current && !exporting) void exportStrip();
   }, [paymentStatus, canExport]); // eslint-disable-line react-hooks/exhaustive-deps -- resume a paid export after photos finish restoring.
+  const clearPendingOrder = () => {
+    setOrderId(""); setPaymentReference(""); setPaymentExpiresAt("");
+    setPaymentStatus("idle"); setPaymentOpen(false);
+    sessionStorage.removeItem("galaxy-pending-export-v1");
+  };
   const openPayment = async () => {
     if (!canExport || exporting) return;
     if (paymentStatus === "paid") { if (preparedBlobRef.current) publishStrip(preparedBlobRef.current); else void exportStrip(); return; }
-    if (orderId && paymentStatus === "waiting") { setPaymentOpen(true); return; }
+    if (orderId && paymentStatus === "waiting") {
+      if (pendingOrderIsActive(paymentExpiresAt, now)) { setPaymentOpen(true); return; }
+      clearPendingOrder();
+    }
     setExporting(true);
     try {
       await ensureAnonymousSession();
@@ -268,7 +278,21 @@ export default function GalaxyBooth() {
         void refreshEntitlements();
         return;
       }
-      // Trakteer ignores the order-code query. Never invite a payment we cannot reconcile.
+      const { data, error } = await client.rpc("galaxy_create_export_order", {
+        payload: { template: templateId, filter, stickers, strip_size: stripSize, photo_count: previewSlots.length },
+      });
+      if (error) throw error;
+      const order = Array.isArray(data) ? data[0] : data;
+      if (!order?.id || !order?.reference_code || !pendingOrderIsActive(order.expires_at, now)) throw new Error("Order pembayaran belum valid. Coba lagi.");
+      buildTrakteerPaymentUrl(order.reference_code);
+      try {
+        sessionStorage.setItem("galaxy-pending-export-v1", JSON.stringify({ id: order.id, reference: order.reference_code, expiresAt: order.expires_at, photos: previewSlots, stripSize, templateId, filter, stickers }));
+      } catch { throw new Error("Penyimpanan sementara HP penuh. Bebaskan ruang, lalu coba lagi sebelum membayar."); }
+      setOrderId(order.id);
+      paidHandledRef.current = false;
+      setPaymentReference(order.reference_code);
+      setPaymentExpiresAt(order.expires_at);
+      setPaymentStatus("waiting");
       setPaymentOpen(true);
     } catch (error) {
       notify(error instanceof Error ? error.message : "Order pembayaran belum dapat dibuat.");
@@ -278,14 +302,18 @@ export default function GalaxyBooth() {
     const client = supabase;
     if (!orderId || !client || paymentStatus !== "waiting") return;
     const poll = async () => {
-      const { data } = await client.from("galaxy_export_orders").select("status").eq("id", orderId).maybeSingle();
-      if (data?.status === "paid" && !paidHandledRef.current) {
+      const { data, error } = await client.from("galaxy_export_orders").select("status,expires_at").eq("id", orderId).maybeSingle();
+      if (error) return;
+      if (!data) { clearPendingOrder(); notify("Order tidak lagi bisa diakses dari akun ini. Jangan bayar lewat tautan lama."); return; }
+      if (data.status === "paid" && !paidHandledRef.current) {
         paidHandledRef.current = true;
         setPaymentStatus("paid");
         setPaymentOpen(false);
         notify("Pembayaran diterima. Strip siap disimpan.");
         if (preparedBlobRef.current) publishStrip(preparedBlobRef.current);
         else notify("Pembayaran aman. Foto sedang dipulihkan untuk unduhan.");
+      } else if (data.status !== "paid" && !pendingOrderIsActive(data.expires_at, Date.now())) {
+        clearPendingOrder(); notify("Order kadaluarsa. Buat order baru sebelum membayar.");
       }
     };
     void poll();
@@ -376,6 +404,11 @@ export default function GalaxyBooth() {
         if (pendingRaw) {
           const pending = JSON.parse(pendingRaw) as { id?: string; reference?: string; photos?: string[]; stripSize?: StripSize; templateId?: string; filter?: string; stickers?: string[] };
           if (pending.id && /^[0-9a-f-]{36}$/i.test(pending.id) && pending.reference && /^[A-Z0-9]{8}$/.test(pending.reference)) {
+            const { data: savedOrder, error: savedOrderError } = await client.from("galaxy_export_orders").select("status,expires_at,reference_code").eq("id", pending.id).maybeSingle();
+            if (savedOrderError) { notify("Order belum bisa dipulihkan. Coba muat ulang sebelum membayar."); return; }
+            if (!savedOrder || savedOrder.reference_code !== pending.reference || (savedOrder.status !== "paid" && !pendingOrderIsActive(savedOrder.expires_at, Date.now()))) {
+              sessionStorage.removeItem("galaxy-pending-export-v1"); return;
+            }
             if (Array.isArray(pending.photos) && pending.photos.every((photo) => typeof photo === "string" && photo.length < 2000000 && isImageSource(photo))) setPhotos(pending.photos.slice(0, 4));
             if (pending.stripSize === "three" || pending.stripSize === "four") setStripSize(pending.stripSize);
             const savedTemplate = TEMPLATES.find((entry) => entry.id === pending.templateId);
@@ -383,7 +416,7 @@ export default function GalaxyBooth() {
             const savedFilter = FILTERS.find((entry) => entry.id === pending.filter);
             if (savedFilter) setFilter(savedFilter.id);
             if (Array.isArray(pending.stickers)) setStickers(pending.stickers.filter((sticker): sticker is string => typeof sticker === "string" && STICKERS.includes(sticker)).slice(0, 8));
-            setOrderId(pending.id); setPaymentReference(pending.reference); setPaymentStatus("waiting");
+            setOrderId(pending.id); setPaymentReference(pending.reference); setPaymentExpiresAt(savedOrder.expires_at); setPaymentStatus(savedOrder.status === "paid" ? "paid" : "waiting");
           } else sessionStorage.removeItem("galaxy-pending-export-v1");
         }
       } catch { localStorage.removeItem("galaxy-room-v1"); sessionStorage.removeItem("galaxy-pending-export-v1"); }
@@ -422,9 +455,9 @@ export default function GalaxyBooth() {
     <section className="galaxy-studio" id="studio" aria-label="Studio Galaxy Photobooth">
       <section className="capture-console"><div className="console-head"><div><span className="module-label">01 · FOTO</span><h2>Ruang kamera</h2></div><span className="shot-count">{roomId ? completedPhotoCount : photos.length}/{totalSlots} FOTO</span></div><div className="mode-tabs"><button className={cameraOn ? "active" : ""} onClick={startCamera}>Kamera</button><button onClick={() => inputRef.current?.click()}>Upload</button><button onClick={useExamples}>Contoh</button></div><div className="camera-stage">{cameraOn && <video className={`galaxy-camera ${mirrorOn ? "mirrored" : ""}`} ref={videoRef} autoPlay playsInline muted />}<div aria-hidden="true" className="star-layer" /><span className="corner north-west" /><span className="corner north-east" /><span className="corner south-west" /><span className="corner south-east" />{!cameraOn && <div className="camera-empty"><span className="orbit-orb" aria-hidden="true" /><b>SIAP MELUNCUR?</b><p>Nyalakan kamera atau pilih foto dari galeri.</p></div>}<span className="camera-badge">{cameraOn ? "KAMERA AKTIF" : "MODE PRIVAT"}</span>{countdown !== null && <div className="countdown-orbit" aria-live="assertive">{countdown}</div>}</div><div className="capture-tools"><button onClick={() => setTimerSeconds((current) => current === 0 ? 3 : current === 3 ? 5 : 0)}>Timer: {timerSeconds === 0 ? "Off" : `${timerSeconds} dtk`}</button><button onClick={() => setMirrorOn((current) => !current)}>Mirror: {mirrorOn ? "Aktif" : "Off"}</button></div><div className="capture-main"><button className="clear-action" onClick={() => { if (roomId) void retakeRoomPhoto(); else { setPhotos([]); notify("Semua foto dihapus."); } }}>{roomId ? "Ulang foto terakhir" : "Bersihkan"}</button><input ref={inputRef} type="file" accept="image/*" multiple hidden onChange={uploadPhotos} /><button className="upload-action" onClick={() => inputRef.current?.click()}>Upload foto</button><button className="snap-action" onClick={() => void triggerCapture()}>{countdown !== null ? `Siap… ${countdown}` : "Ambil foto"} <span aria-hidden="true" /></button></div><div className="frame-strip" aria-label="Slot foto yang akan dipakai">{(roomId ? previewSlots : slots).map((photo, index) => <div className="frame-slot-group" key={index}><button className={`frame-slot ${photo ? "filled" : ""}`} onClick={() => { if (!photo) return; if (roomId) void retakeRoomPhoto(index); else setPhotos((current) => current.filter((_, slotIndex) => slotIndex !== index)); }} aria-label={photo ? `Hapus foto ${index + 1}` : `Slot foto ${index + 1} kosong`}><span>{isImageSource(photo) ? <img src={photo} alt="" /> : photo ? `0${index + 1}` : `+ ${index + 1}`}</span></button>{isImageSource(photo) && !roomId && <button className="rotate-slot" onClick={() => void rotatePhoto(index)} aria-label={`Putar foto ${index + 1} searah jarum jam`}>Putar ↻</button>}</div>)}</div><p className="console-tip">Ketuk slot yang sudah terisi untuk menghapus dan foto ulang.</p>{roomId && <div className="ldr-live"><div><span>ROOM {roomCode}</span><b>{syncedPhotos.length} foto kebaca di orbit</b></div><div className="ldr-photo-grid">{syncedPhotos.length ? syncedPhotos.map((photo) => <img key={`${photo.user_id}-${photo.photo_index}`} src={photo.photo_data} alt="Foto teman di room" />) : <p>Belum ada foto masuk dari teman. Begitu dia jepret, muncul di sini.</p>}</div></div>}</section>
       <section className="strip-column" aria-label="Preview strip foto"><p className="module-label">PREVIEW LANGSUNG</p><GalaxyStrip photos={previewSlots} template={template} filter={filter} stickers={stickers} /><p>Ubah gaya di panel kanan. Foto asli akan terlihat di sini dan ikut masuk ke file PNG.</p></section>
-      <section className="style-console"><div className="console-head"><div><span className="module-label">02 · GAYA STRIP</span><h2>Pilih semesta</h2></div><span className="style-count">{TEMPLATES.length} GAYA</span></div><div className="format-row"><span>Jumlah foto</span><div><button disabled={Boolean(roomId)} className={stripSize === "three" ? "active" : ""} onClick={() => { setStripSize("three"); setPhotos((current) => current.slice(0, 3)); }}>3 foto</button><button disabled={Boolean(roomId)} className={stripSize === "four" ? "active" : ""} onClick={() => setStripSize("four")}>4 foto</button></div></div><div className="template-grid">{TEMPLATES.map((item) => <button key={item.id} className={`template-card ${item.id === templateId ? "selected" : ""}`} onClick={() => setTemplateId(item.id)}><TemplateThumb template={item} /><span><b>{item.name}</b><small>{item.caption}</small></span></button>)}</div><div className="finish-row"><span>Tampilan foto</span><div>{FILTERS.map((item) => <button key={item.id} className={filter === item.id ? "active" : ""} onClick={() => setFilter(item.id)}><b>{item.name}</b><small>{item.vibe}</small></button>)}</div></div><div className="sticker-row"><span>Sticker kosmik <small>{STICKERS.length} pilihan</small></span><div className="sticker-groups">{STICKER_GROUPS.map((group) => <section key={group.label}><b>{group.label}</b><div>{group.items.map((sticker) => <button key={sticker} className={stickers.includes(sticker) ? "active" : ""} onClick={() => toggleSticker(sticker)} aria-label={`Tambah atau hapus stiker ${sticker}`}>{sticker}</button>)}</div></section>)}</div></div><div className="style-footer"><a href={TRAKTEER_URL} target="_blank" rel="noreferrer" className="support-card"><span aria-hidden="true" className="support-spark" /><span><b>Dukung Galaxy</b><small>Donasi ini tidak membuka unduhan.</small></span><strong>↗</strong></a>{downloadReady(Boolean(downloadUrl), downloadUrl) ? <><a ref={downloadRef} className="download-action ready-download" href={downloadUrl} download="galaxy-photobooth-strip.png">Simpan strip PNG</a><a className="download-fallback" href={downloadUrl} target="_blank" rel="noreferrer">Di iPhone nggak tersimpan? Buka gambar, lalu tekan lama untuk Simpan.</a>{exportIsStale && <><p role="status">Foto/gaya berubah. File di atas masih versi sebelumnya.</p>{paymentStatus !== "paid" && <button className="download-action" disabled={!canExport || exporting} onClick={() => void openPayment()}>{exporting ? "Menyiapkan versi baru…" : freeLabel ? `Siapkan versi baru · ${freeLabel}` : "Versi baru: pembayaran belum tersedia"}</button>}</>}</> : <button className="download-action" disabled={!canExport || exporting} onClick={() => void openPayment()}>{canExport ? (exporting ? "Menyiapkan gambar…" : freeLabel ?? (paymentStatus === "paid" ? "Pembayaran diterima · siapkan PNG" : paymentStatus === "waiting" ? "Cek pembayaran sebelumnya" : "Pembayaran sementara ditutup")) : (previewSlots.some((photo) => photo && !isImageSource(photo)) ? "Ganti contoh dengan foto asli" : `Isi ${totalSlots - completedPhotoCount} foto lagi${freeLabel ? ` · ${freeLabel}` : ""}`)}</button>}</div></section>
+      <section className="style-console"><div className="console-head"><div><span className="module-label">02 · GAYA STRIP</span><h2>Pilih semesta</h2></div><span className="style-count">{TEMPLATES.length} GAYA</span></div><div className="format-row"><span>Jumlah foto</span><div><button disabled={Boolean(roomId)} className={stripSize === "three" ? "active" : ""} onClick={() => { setStripSize("three"); setPhotos((current) => current.slice(0, 3)); }}>3 foto</button><button disabled={Boolean(roomId)} className={stripSize === "four" ? "active" : ""} onClick={() => setStripSize("four")}>4 foto</button></div></div><div className="template-grid">{TEMPLATES.map((item) => <button key={item.id} className={`template-card ${item.id === templateId ? "selected" : ""}`} onClick={() => setTemplateId(item.id)}><TemplateThumb template={item} /><span><b>{item.name}</b><small>{item.caption}</small></span></button>)}</div><div className="finish-row"><span>Tampilan foto</span><div>{FILTERS.map((item) => <button key={item.id} className={filter === item.id ? "active" : ""} onClick={() => setFilter(item.id)}><b>{item.name}</b><small>{item.vibe}</small></button>)}</div></div><div className="sticker-row"><span>Sticker kosmik <small>{STICKERS.length} pilihan</small></span><div className="sticker-groups">{STICKER_GROUPS.map((group) => <section key={group.label}><b>{group.label}</b><div>{group.items.map((sticker) => <button key={sticker} className={stickers.includes(sticker) ? "active" : ""} onClick={() => toggleSticker(sticker)} aria-label={`Tambah atau hapus stiker ${sticker}`}>{sticker}</button>)}</div></section>)}</div></div><div className="style-footer"><a href={TRAKTEER_URL} target="_blank" rel="noreferrer" className="support-card"><span aria-hidden="true" className="support-spark" /><span><b>Dukung Galaxy</b><small>Donasi ini tidak membuka unduhan.</small></span><strong>↗</strong></a>{downloadReady(Boolean(downloadUrl), downloadUrl) ? <><a ref={downloadRef} className="download-action ready-download" href={downloadUrl} download="galaxy-photobooth-strip.png">Simpan strip PNG</a><a className="download-fallback" href={downloadUrl} target="_blank" rel="noreferrer">Di iPhone nggak tersimpan? Buka gambar, lalu tekan lama untuk Simpan.</a>{exportIsStale && <><p role="status">Foto/gaya berubah. File di atas masih versi sebelumnya.</p>{paymentStatus !== "paid" && <button className="download-action" disabled={!canExport || exporting} onClick={() => void openPayment()}>{exporting ? "Menyiapkan versi baru…" : freeLabel ? `Siapkan versi baru · ${freeLabel}` : "Versi baru: Rp5.000"}</button>}</>}</> : <button className="download-action" disabled={!canExport || exporting} onClick={() => void openPayment()}>{canExport ? (exporting ? "Menyiapkan gambar…" : freeLabel ?? (paymentStatus === "paid" ? "Pembayaran diterima · siapkan PNG" : paymentStatus === "waiting" ? "Cek pembayaran · Rp5.000" : "Buka unduhan · Rp5.000")) : (previewSlots.some((photo) => photo && !isImageSource(photo)) ? "Ganti contoh dengan foto asli" : `Isi ${totalSlots - completedPhotoCount} foto lagi${freeLabel ? ` · ${freeLabel}` : ""}`)}</button>}</div></section>
     </section>
-    <footer className="galaxy-footer"><span>GALAXY PHOTOBOOTH · DIBUAT UNTUK MOMEN KECIL</span><a href={TRAKTEER_URL} target="_blank" rel="noreferrer">Dukung pengembangan</a></footer>{paymentOpen && <div className="paywall" role="dialog" aria-modal="true" aria-labelledby="paywall-title"><div className="paywall-card"><button className="paywall-close" onClick={() => setPaymentOpen(false)} aria-label="Tutup pembayaran">×</button><p className="module-label">GALAXY EXPORT PASS</p><h2 id="paywall-title">Pembayaran Trakteer<br />sementara ditutup</h2><p>Trakteer belum mengisi kode order otomatis pada formulir. Kami tidak akan mengarahkanmu membayar sebelum itu bekerja, supaya pembayaran tidak hilang tanpa unduhan. Kode redeem yang aktif tetap bisa dipakai. Tombol donasi Trakteer bukan pembayaran ekspor.</p><button type="button" className="paywall-pay" onClick={() => { setPaymentOpen(false); setAccountOpen(true); }}>Punya kode redeem? Buka akun</button>{paymentReference && paymentStatus === "waiting" && <p className="payment-wait">Order sebelumnya GALAXY-{paymentReference} masih dicek. Jangan lakukan pembayaran baru.</p>}</div></div>}<GalaxyAccount open={accountOpen} onClose={() => setAccountOpen(false)} onAuthChange={setAccountEmail} onRedeem={() => void refreshEntitlements()} />{toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
+    <footer className="galaxy-footer"><span>GALAXY PHOTOBOOTH · DIBUAT UNTUK MOMEN KECIL</span><a href={TRAKTEER_URL} target="_blank" rel="noreferrer">Dukung pengembangan</a></footer>{paymentOpen && <div className="paywall" role="dialog" aria-modal="true" aria-labelledby="paywall-title"><div className="paywall-card"><button className="paywall-close" onClick={() => setPaymentOpen(false)} aria-label="Tutup pembayaran">×</button><p className="module-label">GALAXY EXPORT PASS</p><h2 id="paywall-title">Buka strip PNG<br />Rp5.000</h2><p>Kode transaksi dibawa otomatis ke kolom pesan Trakteer. Tunggu modal pembayaran selesai dimuat, pilih 1 Cendol, lalu pastikan kolom Pesan berisi kode di bawah. Kalau kosong, jangan bayar. Unduhan aktif setelah webhook pembayaran cocok dengan order ini.</p><div className="payment-reference">GALAXY-{paymentReference}</div><a href={buildTrakteerPaymentUrl(paymentReference)} target="_blank" rel="noopener noreferrer" className="paywall-pay">Bayar di Trakteer · kode otomatis ↗</a><p className="payment-wait">{paymentStatus === "paid" ? "Pembayaran diterima." : "Menunggu verifikasi pembayaran otomatis…"}</p><button type="button" className="paywall-demo" onClick={() => { setPaymentOpen(false); setAccountOpen(true); }}>Punya kode redeem? Buka akun</button></div></div>}<GalaxyAccount open={accountOpen} onClose={() => setAccountOpen(false)} onAuthChange={setAccountEmail} onRedeem={() => void refreshEntitlements()} />{toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
   </main>;
 }
 
