@@ -9,6 +9,7 @@ import "./filters.css";
 import "./mobile.css";
 import "./photo-fit.css";
 import "./anti-spam.css";
+import "./motion.css";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
